@@ -239,7 +239,8 @@ install_cron_service() {
 
     if command -v apt-get >/dev/null 2>&1; then
         echo "检测到 Debian/Ubuntu 系统，使用 apt 安装 cron"
-        if run_privileged apt-get update >/dev/null 2>&1 && run_privileged apt-get install -y cron >/dev/null 2>&1; then
+        if run_privileged env DEBIAN_FRONTEND=noninteractive apt-get update </dev/null >/dev/null 2>&1 &&
+            run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y cron </dev/null >/dev/null 2>&1; then
             run_privileged systemctl enable cron >/dev/null 2>&1 || true
             run_privileged systemctl start cron >/dev/null 2>&1 || run_privileged service cron start >/dev/null 2>&1 || true
             return 0
@@ -452,12 +453,14 @@ EOF
 
 remove_systemd_timer() {
     local service_name="$1"
-    command -v systemctl >/dev/null 2>&1 || return 0
+    command -v systemctl >/dev/null 2>&1 || return 1
 
+    local removed_any=false
     if systemctl --user is-enabled "${service_name}.timer" >/dev/null 2>&1 ||
         systemctl --user is-active "${service_name}.timer" >/dev/null 2>&1; then
         systemctl --user disable --now "${service_name}.timer" >/dev/null 2>&1 || true
         echo "已停止并禁用 systemd timer: ${service_name}.timer"
+        removed_any=true
     fi
 
     local user_systemd_dir="$HOME/.config/systemd/user"
@@ -473,7 +476,9 @@ remove_systemd_timer() {
     if [ "$removed_unit" = "true" ]; then
         systemctl --user daemon-reload >/dev/null 2>&1 || true
         echo "已删除 systemd 单元文件: ${service_name}"
+        removed_any=true
     fi
+    [ "$removed_any" = "true" ]
 }
 
 show_manual_setup_guide() {
@@ -509,7 +514,7 @@ setup_scheduler() {
 
     echo "正在设置定时任务..."
     if setup_cron_with_checks "$exec_script" "$interval" "$instance_id" "$log_file"; then
-        remove_systemd_timer "$service_name"
+        remove_systemd_timer "$service_name" || true
         echo "✓ cron 定时任务设置成功"
         return 0
     fi
@@ -538,8 +543,7 @@ create_execution_script() {
     local bot_token="$8"
     local chat_id="$9"
     local log_file="${10}"
-
-    local exec_script="$install_dir/${SCRIPT_NAME}-${instance_id}.sh"
+    local exec_script="${11:-$install_dir/${SCRIPT_NAME}-${instance_id}.sh}"
 
     (
         umask 077
@@ -633,6 +637,69 @@ send_telegram_message() {
         >/dev/null 2>&1; then
         printf '%s: 警告: Telegram 通知发送失败，请检查 Bot Token、Chat ID 及网络连通性\n' \
             "$(date '+%Y-%m-%d %H:%M:%S')" >&2
+    fi
+}
+
+LOCK_DIR=""
+cleanup_runtime() {
+    if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+    fi
+}
+
+acquire_instance_lock() {
+    if command -v flock >/dev/null 2>&1; then
+        exec 200>"$DDNS_DIR/.cf-lock_${INSTANCE_ID}.lock"
+        if ! flock -n 200; then
+            printf '%s: 实例 %s 正在运行，跳过本次执行\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$INSTANCE_ID"
+            return 1
+        fi
+        return 0
+    fi
+
+    local lock_path="$DDNS_DIR/.cf-lock_${INSTANCE_ID}.lockdir"
+    if ! mkdir "$lock_path" 2>/dev/null; then
+        local old_pid=""
+        [ -f "$lock_path/pid" ] && old_pid=$(cat "$lock_path/pid" 2>/dev/null || true)
+        if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+            printf '%s: 实例 %s (PID %s) 正在运行，跳过本次执行\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$INSTANCE_ID" "$old_pid"
+            return 1
+        fi
+        rm -rf "$lock_path" 2>/dev/null || true
+        if ! mkdir "$lock_path" 2>/dev/null; then
+            printf '%s: 实例 %s 正在运行，跳过本次执行\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$INSTANCE_ID"
+            return 1
+        fi
+    fi
+    printf '%s\n' "$$" > "$lock_path/pid"
+    LOCK_DIR="$lock_path"
+    trap cleanup_runtime EXIT
+    return 0
+}
+
+get_last_status() {
+    if [ -f "$STATUS_FILE" ]; then
+        tr -d '[:space:]' < "$STATUS_FILE" 2>/dev/null || true
+    fi
+}
+
+set_last_status() {
+    local st="$1"
+    (
+        umask 077
+        printf '%s\n' "$st" > "${STATUS_FILE}.tmp.$$"
+        mv -f "${STATUS_FILE}.tmp.$$" "$STATUS_FILE"
+    )
+}
+
+notify_failure_once() {
+    local fail_state="$1"
+    local message="$2"
+    if [ "$FORCE" = "true" ] || [ "$PREV_STATUS" != "$fail_state" ]; then
+        send_telegram_message "$message" "false"
+    fi
+    if [ "${DDNS_VERIFY_MODE:-0}" != "1" ]; then
+        set_last_status "$fail_state"
     fi
 }
 
@@ -798,7 +865,7 @@ resolve_cloudflare_ids() {
         err_msg=$(printf '%s' "$zone_resp" | cf_json_query "error")
         printf '%s: 错误: 无法获取区域 ID (%s)%s\n' \
             "$(date '+%Y-%m-%d %H:%M:%S')" "$CFZONE_NAME" "${err_msg:+: $err_msg}" >&2
-        send_telegram_message "无法获取 CloudFlare 区域 ID (${CFZONE_NAME})${err_msg:+: $err_msg}" "false"
+        notify_failure_once "cf_error" "无法获取 CloudFlare 区域 ID (${CFZONE_NAME})${err_msg:+: $err_msg}"
         return 1
     fi
 
@@ -816,13 +883,39 @@ resolve_cloudflare_ids() {
     CFRECORD_PROXIED=$(printf '%s' "$rec_resp" | cf_json_query "result" "proxied")
     [ -z "$CFRECORD_PROXIED" ] && CFRECORD_PROXIED="false"
 
-    if [ "$rec_ok" != "true" ] || [ -z "$CFRECORD_ID" ]; then
+    if [ "$rec_ok" != "true" ]; then
         local err_msg
         err_msg=$(printf '%s' "$rec_resp" | cf_json_query "error")
-        printf '%s: 错误: 无法获取 %s 记录 ID (%s)%s\n' \
+        printf '%s: 错误: 查询 %s 记录失败 (%s)%s\n' \
             "$(date '+%Y-%m-%d %H:%M:%S')" "$CFRECORD_TYPE" "$CFRECORD_NAME" "${err_msg:+: $err_msg}" >&2
-        send_telegram_message "无法获取 DNS 记录 ID (${CFRECORD_NAME} ${CFRECORD_TYPE})${err_msg:+: $err_msg}" "false"
+        notify_failure_once "cf_error" "查询 DNS 记录失败 (${CFRECORD_NAME} ${CFRECORD_TYPE})${err_msg:+: $err_msg}"
         return 1
+    fi
+
+    if [ -z "$CFRECORD_ID" ]; then
+        printf '%s: 未找到现有 %s 记录 (%s)，正在自动创建 DNS-only 记录...\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$CFRECORD_TYPE" "$CFRECORD_NAME"
+        local create_payload create_resp create_ok
+        create_payload=$(printf '{"type":"%s","name":"%s","content":"%s","ttl":%s,"proxied":false}' \
+            "$CFRECORD_TYPE" "$CFRECORD_NAME" "$WAN_IP" "$CFTTL")
+        create_resp=$(curl -sS --connect-timeout 10 --max-time 20 \
+            -X POST "https://api.cloudflare.com/client/v4/zones/${CFZONE_ID}/dns_records" \
+            -H "Authorization: Bearer ${CFTOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "$create_payload" 2>/dev/null || true)
+        create_ok=$(printf '%s' "$create_resp" | cf_json_query "success")
+        CFRECORD_ID=$(printf '%s' "$create_resp" | cf_json_query "result" "id")
+        CFRECORD_PROXIED="false"
+
+        if [ "$create_ok" != "true" ] || [ -z "$CFRECORD_ID" ]; then
+            local err_msg
+            err_msg=$(printf '%s' "$create_resp" | cf_json_query "error")
+            printf '%s: 错误: 自动创建 %s 记录失败 (%s)%s\n' \
+                "$(date '+%Y-%m-%d %H:%M:%S')" "$CFRECORD_TYPE" "$CFRECORD_NAME" "${err_msg:+: $err_msg}" >&2
+            notify_failure_once "cf_error" "自动创建 DNS 记录失败 (${CFRECORD_NAME} ${CFRECORD_TYPE})${err_msg:+: $err_msg}"
+            return 1
+        fi
+        RECORD_JUST_CREATED="true"
     fi
 
     (
@@ -858,19 +951,26 @@ patch_dns_record() {
 }
 
 DDNS_DIR="$HOME/.ddns"
+STATUS_FILE="$DDNS_DIR/.cf-status_${INSTANCE_ID}.txt"
 (
     umask 077
     mkdir -p "$DDNS_DIR"
 )
 
+if ! acquire_instance_lock; then
+    exit 0
+fi
+
 if [ -n "${LOG_FILE:-}" ]; then
     rotate_logs_if_needed "$LOG_FILE" 1000 500
 fi
 
+PREV_STATUS=$(get_last_status)
+
 WAN_IP=""
 if ! WAN_IP=$(fetch_public_ip "$CFRECORD_TYPE" "false") || [ -z "$WAN_IP" ]; then
     printf '%s: 错误: 无法获取公网 %s 地址\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$CFRECORD_TYPE" >&2
-    send_telegram_message "无法获取公网 ${CFRECORD_TYPE} 地址" "false"
+    notify_failure_once "ip_error" "无法获取公网 ${CFRECORD_TYPE} 地址"
     exit 1
 fi
 
@@ -885,6 +985,10 @@ fi
 
 if [ "$WAN_IP" = "$OLD_WAN_IP" ] && [ "$FORCE" != "true" ]; then
     printf '%s: IP 地址未变化 (%s)，跳过更新\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$WAN_IP"
+    if [ -n "$PREV_STATUS" ] && [ "$PREV_STATUS" != "ok" ]; then
+        set_last_status "ok"
+        send_telegram_message "DDNS 检测已恢复正常，当前 IP 地址: ${WAN_IP}" "true"
+    fi
     exit 0
 fi
 
@@ -893,8 +997,9 @@ CFZONE_ID=""
 CFRECORD_ID=""
 CFRECORD_PROXIED="false"
 USED_ID_CACHE="false"
+RECORD_JUST_CREATED="false"
 
-if [ -f "$ID_FILE" ] &&
+if [ "${DDNS_VERIFY_MODE:-0}" != "1" ] && [ -f "$ID_FILE" ] &&
     [ "$(wc -l < "$ID_FILE" | tr -d '[:space:]')" = "5" ] &&
     [ "$(sed -n '4p' "$ID_FILE")" = "$CFZONE_NAME" ] &&
     [ "$(sed -n '5p' "$ID_FILE")" = "${CFRECORD_NAME}:${CFRECORD_TYPE}" ]; then
@@ -911,20 +1016,20 @@ if [ "$USED_ID_CACHE" != "true" ]; then
 fi
 
 UPDATE_RESPONSE=""
-if ! patch_dns_record; then
+if [ "$RECORD_JUST_CREATED" != "true" ] && ! patch_dns_record; then
     if [ "$USED_ID_CACHE" = "true" ]; then
         rm -f "$ID_FILE"
         resolve_cloudflare_ids || exit 1
-        if ! patch_dns_record; then
+        if [ "$RECORD_JUST_CREATED" != "true" ] && ! patch_dns_record; then
             ERR_MSG=$(printf '%s' "$UPDATE_RESPONSE" | cf_json_query "error")
             printf '%s: DNS 更新失败: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${ERR_MSG:-$UPDATE_RESPONSE}" >&2
-            send_telegram_message "DNS 更新失败: ${ERR_MSG:-未知错误}" "false"
+            notify_failure_once "cf_error" "DNS 更新失败: ${ERR_MSG:-未知错误}"
             exit 1
         fi
     else
         ERR_MSG=$(printf '%s' "$UPDATE_RESPONSE" | cf_json_query "error")
         printf '%s: DNS 更新失败: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${ERR_MSG:-$UPDATE_RESPONSE}" >&2
-        send_telegram_message "DNS 更新失败: ${ERR_MSG:-未知错误}" "false"
+        notify_failure_once "cf_error" "DNS 更新失败: ${ERR_MSG:-未知错误}"
         exit 1
     fi
 fi
@@ -937,14 +1042,23 @@ fi
 if [ "$CFRECORD_TYPE" = "A" ] && [ -f "$LEGACY_WAN_IP_FILE" ]; then
     rm -f "$LEGACY_WAN_IP_FILE"
 fi
+set_last_status "ok"
 
-printf '%s: DNS 更新成功: %s (%s) -> %s\n' \
-    "$(date '+%Y-%m-%d %H:%M:%S')" "$CFRECORD_NAME" "$CFRECORD_TYPE" "$WAN_IP"
+if [ "$RECORD_JUST_CREATED" = "true" ]; then
+    printf '%s: DNS 记录已自动创建并更新: %s (%s) -> %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$CFRECORD_NAME" "$CFRECORD_TYPE" "$WAN_IP"
+    send_telegram_message "已自动创建 DNS 记录并指向 ${WAN_IP}" "true"
+else
+    printf '%s: DNS 更新成功: %s (%s) -> %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$CFRECORD_NAME" "$CFRECORD_TYPE" "$WAN_IP"
 
-if [ -n "$OLD_WAN_IP" ] && [ "$OLD_WAN_IP" != "$WAN_IP" ]; then
-    send_telegram_message "DNS 记录更新成功！IP 地址从 ${OLD_WAN_IP} 变更为 ${WAN_IP}" "true"
-elif [ "$FORCE" = "true" ]; then
-    send_telegram_message "强制更新 DNS 记录成功！" "true"
+    if [ -n "$OLD_WAN_IP" ] && [ "$OLD_WAN_IP" != "$WAN_IP" ]; then
+        send_telegram_message "DNS 记录更新成功！IP 地址从 ${OLD_WAN_IP} 变更为 ${WAN_IP}" "true"
+    elif [ "$FORCE" = "true" ]; then
+        send_telegram_message "强制更新 DNS 记录成功！" "true"
+    elif [ -n "$PREV_STATUS" ] && [ "$PREV_STATUS" != "ok" ]; then
+        send_telegram_message "DDNS 更新已恢复正常，当前 IP 地址: ${WAN_IP}" "true"
+    fi
 fi
 BODY
         } > "${exec_script}.tmp.$$"
@@ -998,7 +1112,7 @@ cleanup_legacy_if_matching() {
     if [ -n "$legacy_zone" ] && [ -n "$legacy_name" ]; then
         legacy_fqdn=$(normalize_fqdn "$legacy_name" "$legacy_zone")
         if [ "$legacy_fqdn" = "$fqdn" ] && [ "${legacy_type:-A}" = "$record_type" ]; then
-            remove_systemd_timer "$SCRIPT_NAME"
+            remove_systemd_timer "$SCRIPT_NAME" || true
             remove_cron_matching "$LEGACY_EXEC_SCRIPT" >/dev/null 2>&1 || true
             rm -f "$LEGACY_EXEC_SCRIPT"
             rm -f "$DDNS_STATE_DIR/.cf-id_${legacy_fqdn}.txt" "$DDNS_STATE_DIR/.cf-id_${legacy_name}.txt"
@@ -1098,8 +1212,29 @@ install_ddns() {
     local instance_id
     instance_id=$(make_instance_id "$fqdn" "$record_type")
 
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "错误: 未找到 curl 命令，请先安装 curl" >&2
+        exit 1
+    fi
+
     mkdir -p "$install_dir"
     install_dir=$(cd "$install_dir" && pwd)
+
+    local log_file
+    log_file=$(select_log_file)
+
+    local exec_script="$install_dir/${SCRIPT_NAME}-${instance_id}.sh"
+    local candidate_script="$install_dir/.${SCRIPT_NAME}-${instance_id}.candidate.$$"
+
+    echo "正在生成候选执行脚本并执行配置验证..."
+    create_execution_script "$install_dir" "$instance_id" "$token" "$zone" "$fqdn" "$record_type" "$ttl" "$bot_token" "$chat_id" "$log_file" "$candidate_script" >/dev/null
+
+    if ! DDNS_VERIFY_MODE=1 "$candidate_script" -f true; then
+        rm -f "$candidate_script"
+        echo "验证失败，已中止安装（未修改现有脚本与定时任务），请检查 API Token 权限及网络连通性" >&2
+        exit 1
+    fi
+    echo "验证通过！"
 
     cleanup_legacy_if_matching "$fqdn" "$record_type"
 
@@ -1108,18 +1243,13 @@ install_ddns() {
         local META_EXEC_SCRIPT=""
         # shellcheck disable=SC1090
         source "$old_meta"
-        if [ -n "$META_EXEC_SCRIPT" ] && [ "$META_EXEC_SCRIPT" != "$install_dir/${SCRIPT_NAME}-${instance_id}.sh" ]; then
+        if [ -n "$META_EXEC_SCRIPT" ] && [ "$META_EXEC_SCRIPT" != "$exec_script" ]; then
             remove_cron_matching "$META_EXEC_SCRIPT" >/dev/null 2>&1 || true
             rm -f "$META_EXEC_SCRIPT"
         fi
     fi
 
-    local log_file
-    log_file=$(select_log_file)
-
-    echo "正在创建执行脚本..."
-    local exec_script
-    exec_script=$(create_execution_script "$install_dir" "$instance_id" "$token" "$zone" "$fqdn" "$record_type" "$ttl" "$bot_token" "$chat_id" "$log_file")
+    mv -f "$candidate_script" "$exec_script"
 
     local tg_enabled="false"
     [ -n "$bot_token" ] && [ -n "$chat_id" ] && tg_enabled="true"
@@ -1138,17 +1268,6 @@ install_ddns() {
         echo "Telegram 通知: 已启用"
     else
         echo "Telegram 通知: 未启用"
-    fi
-
-    echo ""
-    echo "正在执行配置验证与更新测试..."
-    rm -f "$DDNS_STATE_DIR/.cf-id_${instance_id}.txt"
-    if "$exec_script" -f true; then
-        echo "测试成功！"
-    else
-        echo "测试失败，请检查 API Token 权限及域名解析记录是否已预先创建" >&2
-        echo "提示: 可修正参数后重新 install，或执行 \"$0 remove -h $fqdn -t $record_type\" 清理" >&2
-        exit 1
     fi
 }
 
@@ -1319,8 +1438,11 @@ remove_ddns() {
             continue
         fi
 
-        remove_systemd_timer "${SCRIPT_NAME}-${META_INSTANCE_ID}"
-        if remove_cron_matching "# [${SCRIPT_NAME}:${META_INSTANCE_ID}]" || remove_cron_matching "$META_EXEC_SCRIPT"; then
+        remove_systemd_timer "${SCRIPT_NAME}-${META_INSTANCE_ID}" || true
+        local removed_inst_cron=false
+        remove_cron_matching "# [${SCRIPT_NAME}:${META_INSTANCE_ID}]" && removed_inst_cron=true || true
+        remove_cron_matching "$META_EXEC_SCRIPT" && removed_inst_cron=true || true
+        if [ "$removed_inst_cron" = "true" ]; then
             echo "已移除 cron 定时任务: $META_FQDN ($META_RECORD_TYPE)"
         fi
         if [ -f "$META_EXEC_SCRIPT" ]; then
@@ -1329,7 +1451,10 @@ remove_ddns() {
         fi
         rm -f "$DDNS_STATE_DIR/.cf-id_${META_INSTANCE_ID}.txt" \
               "$DDNS_STATE_DIR/.cf-wan_ip_${META_INSTANCE_ID}.txt" \
+              "$DDNS_STATE_DIR/.cf-status_${META_INSTANCE_ID}.txt" \
+              "$DDNS_STATE_DIR/.cf-lock_${META_INSTANCE_ID}.lock" \
               "$meta_file"
+        rm -rf "$DDNS_STATE_DIR/.cf-lock_${META_INSTANCE_ID}.lockdir"
         if [ "$META_RECORD_TYPE" = "A" ]; then
             rm -f "$DDNS_STATE_DIR/.cf-wan_ip_${META_FQDN}.txt"
         fi
@@ -1338,7 +1463,9 @@ remove_ddns() {
 
     if [ -z "$filter_host" ] && [ -z "$filter_type" ]; then
         local legacy_exec="${filter_dir:-$HOME/.local/bin}/${SCRIPT_NAME}-exec.sh"
-        remove_systemd_timer "$SCRIPT_NAME"
+        if remove_systemd_timer "$SCRIPT_NAME"; then
+            removed_any=true
+        fi
         if remove_cron_matching "$legacy_exec"; then
             echo "已移除旧版 cron 定时任务"
             removed_any=true
