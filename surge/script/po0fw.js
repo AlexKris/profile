@@ -11,13 +11,13 @@
  *   slots  网络名@槽位，逗号分隔；网络名为 WiFi SSID，cellular 代表蜂窝，wired 代表有线；未列出的网络不带 slot
  *   quiet  true 只在失败或本机新出口占坑位时通知；面板触发时成功静默、失败仍通知
  *
- * 只用到 Surge 的 $argument / $input / $network / $httpClient / $persistentStore / $notification / $done。
+ * 只用到 Surge 的 $argument / $cronexp / $trigger / $input / $network / $httpClient / $persistentStore / $notification / $done。
  */
 
 const DEFAULT_API = "https://124.221.69.228/api/firewall";
-const REQ_TIMEOUT = 10;
-const MAX_ATTEMPTS = 3; // 初次请求 + 2 次退避重试（1.5s / 3s），最坏 34.5s < 模块 timeout=45
-const RETRY_BASE_MS = 1500;
+const REQ_TIMEOUT = 15;
+const RETRY_DELAYS_MS = [2000, 5000]; // 初次请求 + 2 次退避重试（2s / 5s），最坏 52s < 模块 timeout=60
+const CRON_FAIL_KEY = "po0fw_cron_fail";
 const IPV4_RE = /^(\d{1,3}(?:\.\d{1,3}){3})(?:\/(\d{1,2}))?$/;
 
 function safeDecode(s) {
@@ -140,20 +140,21 @@ function isRetryable(r) {
 
 async function postWithRetry(url) {
   let r;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  for (let i = 0; i <= RETRY_DELAYS_MS.length; i++) {
     r = await postOnce(url);
-    if (!isRetryable(r) || attempt === MAX_ATTEMPTS) return r;
-    await sleep(RETRY_BASE_MS * attempt);
+    if (!isRetryable(r) || i === RETRY_DELAYS_MS.length) return r;
+    await sleep(RETRY_DELAYS_MS[i]);
   }
   return r;
 }
 
 function parseResponse(r, expectedSlot) {
-  if (r.err) return { ok: false, msg: r.err, detail: "" };
-  if (!r.status) return { ok: false, msg: "网络请求失败", detail: "" };
+  if (r.err) return { ok: false, transient: true, msg: r.err, detail: "" };
+  if (!r.status) return { ok: false, transient: true, msg: "网络请求失败", detail: "" };
   if (r.status === 403) {
     return {
       ok: false,
+      transient: false,
       msg: "槽位冲突（HTTP 403）",
       detail: "当前出口已占用其他槽位，请先到控制台删除旧槽位",
     };
@@ -166,17 +167,18 @@ function parseResponse(r, expectedSlot) {
     const serverMsg = data && typeof data === "object" && (data.message || data.error);
     return {
       ok: false,
+      transient: isRetryable(r),
       msg: `HTTP ${r.status}`,
       detail: String(serverMsg || r.body.trim()).slice(0, 120),
     };
   }
 
   if (!data || typeof data !== "object" || !Array.isArray(data.whitelist)) {
-    return { ok: false, msg: "响应异常", detail: r.body.trim().slice(0, 120) };
+    return { ok: false, transient: false, msg: "响应异常", detail: r.body.trim().slice(0, 120) };
   }
 
   if (data.enabled === false) {
-    return { ok: false, msg: "防火墙未启用", detail: "请先在控制台开启该机器的防火墙白名单" };
+    return { ok: false, transient: false, msg: "防火墙未启用", detail: "请先在控制台开启该机器的防火墙白名单" };
   }
 
   const byIp = new Map();
@@ -197,11 +199,12 @@ function parseResponse(r, expectedSlot) {
   if (currentIp) {
     const matched = byIp.get(currentIp);
     if (!matched) {
-      return { ok: false, msg: "加白未生效", detail: `当前出口 ${currentIp} 不在返回白名单中` };
+      return { ok: false, transient: false, msg: "加白未生效", detail: `当前出口 ${currentIp} 不在返回白名单中` };
     }
     if (expectedSlot !== undefined && hasSlotField && matched.slot !== expectedSlot) {
       return {
         ok: false,
+        transient: false,
         msg: `槽位 @${expectedSlot} 未生效`,
         detail: `当前出口 ${currentIp} 实际位于${matched.slot !== null ? `槽位 ${matched.slot}` : "浮动槽位"}`,
         entries,
@@ -244,6 +247,7 @@ function formatEntries(entries, currentIp) {
   try {
     const rawArg = typeof $argument !== "undefined" ? $argument : "";
     const isPanel = typeof $input !== "undefined" && !!($input && $input.purpose === "panel");
+    const isAutoCron = typeof $cronexp !== "undefined" && typeof $trigger === "undefined";
     const args = parseArgs(rawArg);
     const api = (stripQuotes(args.api) || DEFAULT_API).replace(/\/+$/, "");
     const tokens = parseTokens(args.tokens);
@@ -297,19 +301,18 @@ function formatEntries(entries, currentIp) {
     const netLabel = baseNetLabel + (slot !== undefined ? ` → 槽位 ${slot}` : "");
 
     const results = await Promise.all(tokens.map(async item => {
-      if (!item.tok) return { item, res: { ok: false, msg: "token 为空", detail: "请检查 tokens 参数格式" } };
+      if (!item.tok) return { item, res: { ok: false, transient: false, msg: "token 为空", detail: "请检查 tokens 参数格式" } };
       const url = `${api}/${encodeURIComponent(item.tok)}/add` + (slot !== undefined ? `?slot=${encodeURIComponent(slot)}` : "");
       const r = await postWithRetry(url);
       return { item, res: parseResponse(r, slot) };
     }));
 
     const lines = [];
-    let allOk = true;
+    const failures = [];
 
     for (const { item, res } of results) {
       if (!res.ok) {
-        allOk = false;
-        $notification.post(`Po0 防火墙 · ${item.alias}`, `加白失败 · ${res.msg}`, res.detail);
+        failures.push({ item, res });
         lines.push(`${item.alias}  ❌ ${res.msg}`);
         if (res.entries && res.entries.length) {
           lines.push("  " + formatEntries(res.entries, res.currentIp).join(" · "));
@@ -345,6 +348,28 @@ function formatEntries(entries, currentIp) {
 
       lines.push(`${item.alias}  ✅ ${res.entries.length ? `已加白 ${res.entries.length}/${res.limit}` : "已提交"}`);
       if (formatted.length) lines.push("  " + formatted.join(" · "));
+    }
+
+    const allOk = failures.length === 0;
+    if (allOk) {
+      if ($persistentStore.read(CRON_FAIL_KEY) !== null) $persistentStore.write(null, CRON_FAIL_KEY);
+    } else {
+      const onlyTransient = failures.every(f => f.res.transient);
+      let shouldNotify = true;
+      if (isAutoCron && onlyTransient) {
+        const failCount = (parseInt($persistentStore.read(CRON_FAIL_KEY) || "0", 10) || 0) + 1;
+        $persistentStore.write(String(failCount), CRON_FAIL_KEY);
+        shouldNotify = failCount >= 2;
+      }
+      if (shouldNotify) {
+        if (failures.length === 1) {
+          const { item, res } = failures[0];
+          $notification.post(`Po0 防火墙 · ${item.alias}`, `加白失败 · ${res.msg}`, res.detail);
+        } else {
+          const body = failures.map(({ item, res }) => `${item.alias}：${res.msg}${res.detail ? `（${res.detail}）` : ""}`).join("\n");
+          $notification.post("Po0 防火墙", `${failures.length}/${results.length} 台加白失败 · ${netLabel}`, body);
+        }
+      }
     }
 
     lines.push("", `上次运行 ${formatTime()}`);
