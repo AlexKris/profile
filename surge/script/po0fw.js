@@ -1,123 +1,367 @@
 /*
  * po0fw.js — po0 防火墙自动加白（自用极简版）
  *
- * 做的事只有一件：对每个 token 发一次
+ * 对每个 token 并发发送：
  *   POST <api>/<token>/add[?slot=N]
- * 服务端按来源 /24 幂等加白，客户端不查询、不判断，无脑 POST。
+ * 服务端按来源 /24 幂等加白，客户端宽容解析 JSON 回显并校验实际状态。
  *
  * 参数（模块 argument）：
  *   api    加白接口 base URL
  *   tokens 别名:token，逗号分隔，别名可省略
  *   slots  网络名@槽位，逗号分隔；网络名为 WiFi SSID，cellular 代表蜂窝，wired 代表有线；未列出的网络不带 slot
- *   quiet  true 只在失败/新占坑位时通知
+ *   quiet  true 只在失败或本机新出口占坑位时通知；面板触发时成功静默、失败仍通知
  *
- * 只用到 Surge 的 $argument / $network / $httpClient / $persistentStore / $notification / $done。
+ * 只用到 Surge 的 $argument / $input / $network / $httpClient / $persistentStore / $notification / $done。
  */
 
 const DEFAULT_API = "https://124.221.69.228/api/firewall";
-const IPRE = /\b(\d{1,3}(?:\.\d{1,3}){3})(?:\/(\d{1,2}))?\b/g;
+const REQ_TIMEOUT = 10;
+const MAX_ATTEMPTS = 3; // 初次请求 + 2 次退避重试（1.5s / 3s），最坏 34.5s < 模块 timeout=45
+const RETRY_BASE_MS = 1500;
+const IPV4_RE = /^(\d{1,3}(?:\.\d{1,3}){3})(?:\/(\d{1,2}))?$/;
 
 function safeDecode(s) {
   try { return decodeURIComponent(s); } catch (e) { return s; }
 }
 
+function stripQuotes(s) {
+  const t = String(s || "").trim();
+  if (t.length >= 2 && (t[0] === '"' || t[0] === "'") && t[t.length - 1] === t[0]) {
+    const inner = t.slice(1, -1);
+    if (inner.indexOf(t[0]) === -1) return inner.trim();
+  }
+  return t;
+}
+
 function parseArgs(s) {
   const o = {};
-  (s || "").split("&").forEach(kv => {
+  String(s || "").split("&").forEach(kv => {
     const i = kv.indexOf("=");
-    if (i > 0) o[kv.slice(0, i)] = safeDecode(kv.slice(i + 1));
+    if (i > 0) o[kv.slice(0, i).trim()] = safeDecode(kv.slice(i + 1));
   });
   return o;
 }
 
-// 当前网络：蜂窝 → cellular；WiFi → SSID；非蜂窝且读不到 SSID → wired
+function parseTokens(raw) {
+  const cleaned = stripQuotes(raw);
+  if (!cleaned) return [];
+  return cleaned.split(",").map(t => t.trim()).filter(Boolean).map((entry, idx) => {
+    const c = entry.indexOf(":");
+    const alias = (c >= 0 ? entry.slice(0, c).trim() : "") || `#${idx + 1}`;
+    const tok = stripQuotes(c >= 0 ? entry.slice(c + 1) : entry);
+    return { alias, tok };
+  });
+}
+
+// 当前网络：蜂窝 → cellular；WiFi → SSID；非蜂窝且有主接口但读不到 SSID → wired；无接口 → offline
 // 注意：Surge 需要定位权限才读得到 SSID，未授权时 WiFi 也会被判成 wired
 function currentNet() {
   try {
-    if (/^pdp_ip/.test(($network.v4 && $network.v4.primaryInterface) || "")) return { name: "cellular", isCell: true };
+    const v4 = ($network.v4 && $network.v4.primaryInterface) || "";
+    const v6 = ($network.v6 && $network.v6.primaryInterface) || "";
+    const primary = v4 || v6;
+    if (/^pdp_ip/.test(primary)) return { name: "cellular", isCell: true, offline: false };
     const ssid = $network.wifi && $network.wifi.ssid;
-    return { name: ssid || "wired", isCell: false };
-  } catch (e) { return { name: "wired", isCell: false }; }
+    if (ssid) return { name: ssid, isCell: false, offline: false };
+    if (primary) return { name: "wired", isCell: false, offline: false };
+    return { name: "", isCell: false, offline: true };
+  } catch (e) {
+    return { name: "", isCell: false, offline: false };
+  }
 }
 
 function parseSlots(s) {
   const m = new Map();
-  (s || "").split(",").map(t => t.trim()).filter(Boolean).forEach(t => {
+  stripQuotes(s).split(",").map(t => t.trim()).filter(Boolean).forEach(t => {
     const i = t.lastIndexOf("@");
-    if (i > 0 && t.slice(i + 1) !== "") m.set(t.slice(0, i).trim(), t.slice(i + 1));
+    if (i <= 0) return;
+    const netName = t.slice(0, i).trim();
+    const rawSlot = t.slice(i + 1).trim();
+    if (!netName) return;
+    if (/^\d+$/.test(rawSlot)) m.set(netName, { value: String(parseInt(rawSlot, 10)), invalid: null });
+    else m.set(netName, { value: null, invalid: rawSlot });
   });
   return m;
 }
 
-function post(url) {
+function toC24(ip) {
+  const s = String(ip || "").trim();
+  const m = IPV4_RE.exec(s);
+  if (!m) return s;
+  if (!m[2] || m[2] === "24" || m[2] === "32") return m[1].replace(/\.\d+$/, ".0") + "/24";
+  return `${m[1]}/${m[2]}`;
+}
+
+function describeErr(err) {
+  let text = "";
+  if (err && typeof err === "object") text = String(err.message || err.error || err.description || "");
+  else if (err !== null && err !== undefined) text = String(err);
+  text = text.trim();
+  return (!text || text === "null" || text === "undefined" || text === "{}") ? "网络请求失败" : text;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function postOnce(url) {
   return new Promise(resolve => {
     $httpClient.post(
-      { url, policy: "DIRECT", timeout: 20, headers: { "User-Agent": "po0fw-surge/1" } },
-      (err, resp, body) => resolve({ err, status: resp && resp.status, body: body || "" })
+      {
+        url,
+        policy: "DIRECT",
+        timeout: REQ_TIMEOUT,
+        "auto-redirect": false,
+        "auto-cookie": false,
+        headers: { "User-Agent": "po0fw-surge/1" },
+      },
+      (err, resp, body) => resolve({
+        err: err ? describeErr(err) : null,
+        status: resp && (resp.status || resp.statusCode),
+        body: body !== null && body !== undefined ? String(body) : "",
+      })
     );
   });
 }
 
-function extractNets(body) {
-  const set = new Set();
-  let m;
-  IPRE.lastIndex = 0;
-  while ((m = IPRE.exec(body))) {
-    set.add(m[2] ? `${m[1]}/${m[2]}` : m[1].replace(/\.\d+$/, ".0") + "/24");
+function isRetryable(r) {
+  if (r.err || !r.status) return true;
+  if (r.status >= 500 || r.status === 429) return true;
+  if (r.status >= 400 && r.status < 500 && r.status !== 403) {
+    try {
+      JSON.parse(r.body);
+      return false; // 规范 JSON 4xx 为确定性失败，不重试
+    } catch (e) {
+      return true; // 服务端偶发裸 400（如 "Error"）
+    }
   }
-  return [...set];
+  return false;
+}
+
+async function postWithRetry(url) {
+  let r;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    r = await postOnce(url);
+    if (!isRetryable(r) || attempt === MAX_ATTEMPTS) return r;
+    await sleep(RETRY_BASE_MS * attempt);
+  }
+  return r;
+}
+
+function parseResponse(r, expectedSlot) {
+  if (r.err) return { ok: false, msg: r.err, detail: "" };
+  if (!r.status) return { ok: false, msg: "网络请求失败", detail: "" };
+  if (r.status === 403) {
+    return {
+      ok: false,
+      msg: "槽位冲突（HTTP 403）",
+      detail: "当前出口已占用其他槽位，请先到控制台删除旧槽位",
+    };
+  }
+
+  let data = null;
+  try { data = JSON.parse(r.body); } catch (e) {}
+
+  if (r.status < 200 || r.status >= 300) {
+    const serverMsg = data && typeof data === "object" && (data.message || data.error);
+    return {
+      ok: false,
+      msg: `HTTP ${r.status}`,
+      detail: String(serverMsg || r.body.trim()).slice(0, 120),
+    };
+  }
+
+  if (!data || typeof data !== "object" || !Array.isArray(data.whitelist)) {
+    return { ok: false, msg: "响应异常", detail: r.body.trim().slice(0, 120) };
+  }
+
+  if (data.enabled === false) {
+    return { ok: false, msg: "防火墙未启用", detail: "请先在控制台开启该机器的防火墙白名单" };
+  }
+
+  const byIp = new Map();
+  let hasSlotField = false;
+  data.whitelist.forEach(item => {
+    const isObj = item && typeof item === "object";
+    const ip = toC24(isObj ? item.ip : item);
+    if (!ip) return;
+    if (isObj && Object.prototype.hasOwnProperty.call(item, "slot")) hasSlotField = true;
+    const slot = isObj && item.slot !== null && item.slot !== undefined && item.slot !== "" ? String(item.slot) : null;
+    if (!byIp.has(ip) || slot !== null) byIp.set(ip, { ip, slot });
+  });
+
+  const entries = [...byIp.values()];
+  const limit = typeof data.limit === "number" && data.limit > 0 ? data.limit : 5;
+  const currentIp = data.currentIp ? toC24(data.currentIp) : null;
+
+  if (currentIp) {
+    const matched = byIp.get(currentIp);
+    if (!matched) {
+      return { ok: false, msg: "加白未生效", detail: `当前出口 ${currentIp} 不在返回白名单中` };
+    }
+    if (expectedSlot !== undefined && hasSlotField && matched.slot !== expectedSlot) {
+      return {
+        ok: false,
+        msg: `槽位 @${expectedSlot} 未生效`,
+        detail: `当前出口 ${currentIp} 实际位于${matched.slot !== null ? `槽位 ${matched.slot}` : "浮动槽位"}`,
+        entries,
+        limit,
+        currentIp,
+      };
+    }
+  }
+
+  return { ok: true, entries, limit, currentIp };
+}
+
+function readPrevNets(tok) {
+  const suffix = tok.slice(-8);
+  const cur = $persistentStore.read("po0fw_" + suffix);
+  const raw = (cur !== null && cur !== undefined) ? cur : ($persistentStore.read("po0fw:" + suffix) || "");
+  return new Set(raw ? raw.split(",").map(s => s.trim()).filter(Boolean) : []);
+}
+
+function writeNets(tok, entries) {
+  const suffix = tok.slice(-8);
+  $persistentStore.write(entries.map(e => e.ip).join(","), "po0fw_" + suffix);
+  if ($persistentStore.read("po0fw:" + suffix) !== null) $persistentStore.write(null, "po0fw:" + suffix);
+}
+
+function formatTime() {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+}
+
+function formatEntries(entries, currentIp) {
+  return entries.map(e => {
+    const slotTag = e.slot !== null ? `@${e.slot}` : "";
+    const curTag = currentIp && e.ip === currentIp ? "*" : "";
+    return `${e.ip}${slotTag}${curTag}`;
+  });
 }
 
 (async () => {
-  const args = parseArgs($argument);
-  const api = (args.api || DEFAULT_API).replace(/\/+$/, "");
-  const tokens = (args.tokens || "").split(",").map(t => t.trim()).filter(Boolean);
-  const quiet = args.quiet !== "false";
+  try {
+    const rawArg = typeof $argument !== "undefined" ? $argument : "";
+    const isPanel = typeof $input !== "undefined" && !!($input && $input.purpose === "panel");
+    const args = parseArgs(rawArg);
+    const api = (stripQuotes(args.api) || DEFAULT_API).replace(/\/+$/, "");
+    const tokens = parseTokens(args.tokens);
+    const quiet = stripQuotes(args.quiet).toLowerCase() !== "false";
 
-  if (!tokens.length) {
-    $notification.post("Po0 防火墙", "未配置 tokens", "在模块参数里填入 pgnfw_ 开头的 token");
-    return $done({ title: "Po0 防火墙", content: "未配置 tokens" });
-  }
-
-  const net = currentNet();
-  const slot = parseSlots(args.slots).get(net.name);
-  const netLabel = (net.isCell ? "蜂窝" : net.name === "wired" ? "有线" : net.name) + (slot !== undefined ? ` → 槽位 ${slot}` : "");
-  const lines = [];
-
-  for (let i = 0; i < tokens.length; i++) {
-    const c = tokens[i].indexOf(":");
-    const alias = c > 0 ? tokens[i].slice(0, c) : `#${i + 1}`;
-    const tok = c > 0 ? tokens[i].slice(c + 1) : tokens[i];
-    const url = `${api}/${tok}/add` + (slot !== undefined ? `?slot=${encodeURIComponent(slot)}` : "");
-    const key = "po0fw:" + tok.slice(-8);
-
-    const r = await post(url);
-
-    if (r.err || !r.status || r.status >= 400) {
-      const msg = r.err ? String(r.err) : `HTTP ${r.status}`;
-      $notification.post(`Po0 防火墙 · ${alias}`, `加白失败 · ${msg}`, r.body.slice(0, 120));
-      lines.push(`${alias}  ❌ ${msg}`);
-      continue;
+    if (!/^https?:\/\//i.test(api)) {
+      const msg = "api 地址无效";
+      $notification.post("Po0 防火墙", msg, `须以 http:// 或 https:// 开头：${api}`);
+      return $done({
+        title: "Po0 防火墙",
+        content: `❌ ${msg}`,
+        icon: "exclamationmark.shield",
+        "icon-color": "#FF3B30",
+      });
     }
 
-    const nets = extractNets(r.body);
-    const prev = $persistentStore.read(key) || "";
-    const prevN = prev ? prev.split(",").length : 0;
-    $persistentStore.write(nets.join(","), key);
-
-    if (prevN > 0 && nets.length > prevN) {
-      $notification.post(`Po0 防火墙 · ${alias}`, `新占槽位 ${nets.length}/5 · ${netLabel}`, nets.join("\n"));
-    } else if (!quiet) {
-      $notification.post(`Po0 防火墙 · ${alias}`, `已加白 ${nets.length}/5 · ${netLabel}`, nets.join("\n"));
+    if (!tokens.length) {
+      if (!isPanel) $notification.post("Po0 防火墙", "未配置 tokens", "在模块参数里填入 pgnfw_ 开头的 token");
+      return $done({
+        title: "Po0 防火墙",
+        content: "未配置 tokens",
+        icon: "exclamationmark.shield",
+        "icon-color": "#FF3B30",
+      });
     }
 
-    lines.push(`${alias}  ✅ ${nets.length ? `已加白 ${nets.length}/5` : "已提交"}`);
-    if (nets.length) lines.push("  " + nets.join(" · "));
+    const net = currentNet();
+    if (net.offline) {
+      return $done({
+        title: "Po0 防火墙 · 无网络",
+        content: `当前无可用网络，已跳过\n\n上次运行 ${formatTime()}`,
+        icon: "wifi.slash",
+        "icon-color": "#8E8E93",
+      });
+    }
+
+    const slotEntry = net.name ? parseSlots(args.slots).get(net.name) : undefined;
+    if (slotEntry && slotEntry.invalid !== null) {
+      const msg = `槽位无效：@${slotEntry.invalid}`;
+      $notification.post("Po0 防火墙", msg, `网络 ${net.name} 的槽位须为非负整数（如 0～4）`);
+      return $done({
+        title: `Po0 防火墙 · ${net.name}`,
+        content: `❌ ${msg}\n\n上次运行 ${formatTime()}`,
+        icon: "exclamationmark.shield",
+        "icon-color": "#FF3B30",
+      });
+    }
+
+    const slot = slotEntry ? slotEntry.value : undefined;
+    const baseNetLabel = net.isCell ? "蜂窝" : net.name === "wired" ? "有线" : (net.name || "未知网络");
+    const netLabel = baseNetLabel + (slot !== undefined ? ` → 槽位 ${slot}` : "");
+
+    const results = await Promise.all(tokens.map(async item => {
+      if (!item.tok) return { item, res: { ok: false, msg: "token 为空", detail: "请检查 tokens 参数格式" } };
+      const url = `${api}/${encodeURIComponent(item.tok)}/add` + (slot !== undefined ? `?slot=${encodeURIComponent(slot)}` : "");
+      const r = await postWithRetry(url);
+      return { item, res: parseResponse(r, slot) };
+    }));
+
+    const lines = [];
+    let allOk = true;
+
+    for (const { item, res } of results) {
+      if (!res.ok) {
+        allOk = false;
+        $notification.post(`Po0 防火墙 · ${item.alias}`, `加白失败 · ${res.msg}`, res.detail);
+        lines.push(`${item.alias}  ❌ ${res.msg}`);
+        if (res.entries && res.entries.length) {
+          lines.push("  " + formatEntries(res.entries, res.currentIp).join(" · "));
+        }
+        continue;
+      }
+
+      const prevSet = readPrevNets(item.tok);
+      writeNets(item.tok, res.entries);
+
+      const isNewSlot = prevSet.size > 0 && (
+        res.currentIp
+          ? !prevSet.has(res.currentIp)
+          : res.entries.some(e => !prevSet.has(e.ip))
+      );
+
+      const formatted = formatEntries(res.entries, res.currentIp);
+      if (!isPanel) {
+        if (isNewSlot) {
+          $notification.post(
+            `Po0 防火墙 · ${item.alias}`,
+            `新占槽位 ${res.entries.length}/${res.limit} · ${netLabel}`,
+            formatted.join("\n")
+          );
+        } else if (!quiet) {
+          $notification.post(
+            `Po0 防火墙 · ${item.alias}`,
+            `已加白 ${res.entries.length}/${res.limit} · ${netLabel}`,
+            formatted.join("\n")
+          );
+        }
+      }
+
+      lines.push(`${item.alias}  ✅ ${res.entries.length ? `已加白 ${res.entries.length}/${res.limit}` : "已提交"}`);
+      if (formatted.length) lines.push("  " + formatted.join(" · "));
+    }
+
+    lines.push("", `上次运行 ${formatTime()}`);
+    $done({
+      title: `Po0 防火墙 · ${netLabel}`,
+      content: lines.join("\n"),
+      icon: allOk ? "checkmark.shield" : "exclamationmark.shield",
+      "icon-color": allOk ? "#34C759" : "#FF3B30",
+    });
+  } catch (e) {
+    const msg = describeErr(e);
+    try { $notification.post("Po0 防火墙", "脚本异常", msg); } catch (_) {}
+    $done({
+      title: "Po0 防火墙",
+      content: `❌ 脚本异常：${msg}`,
+      icon: "exclamationmark.shield",
+      "icon-color": "#FF3B30",
+    });
   }
-
-  const now = new Date();
-  const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  lines.push("", `上次运行 ${hhmm}`);
-
-  $done({ title: `Po0 防火墙 · ${netLabel}`, content: lines.join("\n") });
 })();
