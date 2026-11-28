@@ -6,6 +6,14 @@
 
 set -uo pipefail
 
+for _sbin_dir in /usr/local/sbin /usr/sbin /sbin; do
+    case ":${PATH:-}:" in
+        *":$_sbin_dir:"*) ;;
+        *) PATH="${PATH:+$PATH:}$_sbin_dir" ;;
+    esac
+done
+export PATH
+
 # 参数解析：--cn | --global（默认）
 REGION="global"
 while [ $# -gt 0 ]; do
@@ -323,10 +331,12 @@ if command -v fail2ban-server &>/dev/null; then
     ok "fail2ban 已安装"
     if (command -v systemctl &>/dev/null && systemctl is-active fail2ban &>/dev/null) || pgrep -x fail2ban-server &>/dev/null; then
         ok "fail2ban 服务运行中"
-        if [ -f /etc/fail2ban/jail.d/custom.conf ]; then
-            ok "自定义配置: jail.d/custom.conf 存在"
+        if [ -f /etc/fail2ban/jail.d/custom.local ]; then
+            ok "自定义配置: jail.d/custom.local 存在"
+        elif [ -f /etc/fail2ban/jail.d/custom.conf ]; then
+            warning "自定义配置: 仍为旧版 jail.d/custom.conf（优先级低于 defaults-debian.conf）"
         else
-            warning "自定义配置: jail.d/custom.conf 不存在"
+            warning "自定义配置: jail.d/custom.local 不存在"
         fi
         # jail 状态
         jails=$(fail2ban-client status 2>/dev/null | grep 'Jail list' | sed 's/.*:\s*//' | tr -d ' ')

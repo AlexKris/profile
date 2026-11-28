@@ -4,6 +4,15 @@
 # 职责：系统更新与基础工具、用户与 SSH 加固、Fail2ban、时区与 Chrony、BBR 与 IP 转发
 set -uo pipefail
 
+# Debian 普通用户默认 PATH 不含 sbin，统一补齐避免 ss/visudo/ufw/nft/chronyd/sysctl 误判缺失
+for _sbin_dir in /usr/local/sbin /usr/sbin /sbin; do
+    case ":${PATH:-}:" in
+        *":$_sbin_dir:"*) ;;
+        *) PATH="${PATH:+$PATH:}$_sbin_dir" ;;
+    esac
+done
+export PATH
+
 readonly SCRIPT_VERSION="3.0.0"
 readonly TESTED_DEBIAN_VERSIONS="11 12 13"
 readonly MIN_PORT=1024
@@ -31,6 +40,9 @@ readonly SSH_LEGACY_SECURITY_CONF="$SSH_CONFIG_DIR/99-security.conf"
 # Debian 13+ systemd-sysctl 默认不再加载 /etc/sysctl.conf，统一写入 /etc/sysctl.d/；99-z- 前缀确保排在 99-sysctl.conf 之后加载
 readonly SYSCTL_CUSTOM_CONF="/etc/sysctl.d/99-z-setup.conf"
 readonly SYSCTL_LEGACY_CONF="/etc/sysctl.d/99-setup.conf"
+# Fail2ban 所有 *.local 晚于 *.conf 加载，确保优先级高于 Debian 的 defaults-debian.conf
+readonly FAIL2BAN_CUSTOM_CONF="/etc/fail2ban/jail.d/custom.local"
+readonly FAIL2BAN_LEGACY_CONF="/etc/fail2ban/jail.d/custom.conf"
 readonly APT_FALLBACK_TMP_DIR="/tmp/setup-apt-fallback-official"
 readonly APT_FALLBACK_LEGACY_SOURCE="/etc/apt/sources.list.d/00-setup-fallback-official.list"
 
@@ -252,7 +264,7 @@ get_effective_ssh_port() {
     local cfg port=""
     cfg=$(read_sshd_effective)
     if [ -n "$cfg" ]; then
-        port=$(echo "$cfg" | awk '/^port / {print $2; exit}')
+        port=$(awk '/^port / {print $2; exit}' <<< "$cfg")
     fi
     if [ -z "$port" ] && [ -f "$SSH_SECURITY_CONF" ]; then
         port=$(awk 'tolower($1) == "port" {print $2; exit}' "$SSH_SECURITY_CONF" 2>/dev/null)
@@ -263,7 +275,7 @@ get_effective_ssh_port() {
     echo "${port:-22}"
 }
 
-# 管道执行（stdin 非 TTY）时启用非交互防卡死，终端直连时保留原有交互能力
+# 管道执行（stdin 非 TTY）时启用非交互并隔离 stdin 防卡死，终端直连时保留原有交互能力
 run_apt_get() {
     if [ -t 0 ]; then
         as_root apt-get "$@"
@@ -271,7 +283,17 @@ run_apt_get() {
         as_root env DEBIAN_FRONTEND=noninteractive apt-get \
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
-            "$@"
+            "$@" </dev/null
+    fi
+}
+
+run_dpkg_configure() {
+    if [ -t 0 ]; then
+        as_root dpkg --configure -a
+    else
+        as_root env DEBIAN_FRONTEND=noninteractive dpkg \
+            --force-confdef --force-confold \
+            --configure -a </dev/null
     fi
 }
 
@@ -500,11 +522,85 @@ check_compatibility() {
     return 0
 }
 
-wait_for_cloud_init() {
-    if command -v cloud-init >/dev/null 2>&1; then
-        log_message "INFO" "等待 cloud-init 完成..."
-        cloud-init status --wait >/dev/null 2>&1 || true
+cloud_init_systemd_busy() {
+    if systemctl list-jobs --no-legend 2>/dev/null \
+        | grep -qE '(^|[[:space:]])cloud-(init(-local|-main|-network)?|config|final)\.service([[:space:]]|$)'; then
+        return 0
     fi
+    local unit state
+    for unit in \
+        cloud-init-local.service \
+        cloud-init-main.service \
+        cloud-init-network.service \
+        cloud-init.service \
+        cloud-config.service \
+        cloud-final.service; do
+        state=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
+        if [ "$state" = "activating" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+wait_for_cloud_init() {
+    command -v cloud-init >/dev/null 2>&1 || return 0
+
+    local max_wait=180
+    local check_interval=3
+    local waited=0
+    local first_wait="true"
+    local raw_status ci_status ext_status
+
+    while true; do
+        if command -v timeout >/dev/null 2>&1; then
+            raw_status=$(timeout 10 cloud-init status --long </dev/null 2>/dev/null || true)
+        else
+            raw_status=$(cloud-init status --long </dev/null 2>/dev/null || true)
+        fi
+        ci_status=$(awk '/^[ \t]*status:[ \t]*/ { sub(/^[ \t]*status:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print; exit }' <<< "$raw_status")
+        ext_status=$(awk '/^[ \t]*extended_status:[ \t]*/ { sub(/^[ \t]*extended_status:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print; exit }' <<< "$raw_status")
+
+        local is_busy="false"
+        case "$ext_status" in
+            *running*)
+                is_busy="true"
+                ;;
+            "")
+                [ "$ci_status" = "running" ] && is_busy="true"
+                ;;
+        esac
+
+        if [ "$is_busy" = "false" ] && [ "$ci_status" = "not started" ] && cloud_init_systemd_busy; then
+            is_busy="true"
+        fi
+
+        if [ "$is_busy" = "false" ]; then
+            if [ "$waited" -gt 0 ]; then
+                log_message "INFO" "cloud-init 已结束 (状态: ${ext_status:-${ci_status:-unknown}}，等待 ${waited} 秒)"
+            elif [ "$ci_status" = "not started" ]; then
+                log_message "INFO" "检测到 cloud-init 未运行 (not started)，跳过等待"
+            elif [ "$ci_status" = "error" ]; then
+                log_message "WARNING" "检测到 cloud-init 处于错误状态 (${ext_status:-error})，跳过等待"
+            fi
+            return 0
+        fi
+
+        if [ "$waited" -ge "$max_wait" ]; then
+            log_message "WARNING" "等待 cloud-init 超时 (${max_wait}秒，当前状态: ${ext_status:-$ci_status})，继续执行"
+            return 0
+        fi
+
+        if [ "$first_wait" = "true" ]; then
+            log_message "INFO" "等待 cloud-init 完成 (当前状态: ${ext_status:-$ci_status})..."
+            first_wait="false"
+        elif [ $((waited % 30)) -eq 0 ]; then
+            log_message "INFO" "继续等待 cloud-init 完成... (${waited}/${max_wait}秒，状态: ${ext_status:-$ci_status})"
+        fi
+
+        sleep "$check_interval"
+        waited=$((waited + check_interval))
+    done
 }
 
 wait_for_apt_locks() {
@@ -581,10 +677,13 @@ wait_for_apt_locks() {
         sleep 2
     fi
 
-    # 锁释放后再检查 dpkg 状态，避免与正在运行的 apt/dpkg 并发冲突
-    if ! as_root dpkg --audit >/dev/null 2>&1; then
+    # 锁释放后再检查 dpkg 状态，避免与正在运行的 apt/dpkg 并发冲突（dpkg --audit 发现异常包时退出码仍为 0，需检查输出）
+    local dpkg_audit_output=""
+    if ! dpkg_audit_output=$(as_root dpkg --audit 2>/dev/null) || [ -n "$dpkg_audit_output" ]; then
         log_message "WARNING" "发现未完成配置的软件包，正在执行 dpkg --configure -a..."
-        as_root dpkg --configure -a || true
+        if ! run_dpkg_configure; then
+            log_message "WARNING" "dpkg --configure -a 未完全成功（若涉及 grub-pc 等需交互配置的包，请先手动执行 DEBIAN_FRONTEND=dialog dpkg --configure -a）"
+        fi
     fi
 
     return 0
@@ -602,7 +701,16 @@ fix_sudo_and_hosts() {
 
     local current_hostname
     current_hostname=$(hostname | tr -d '\n' | sed 's/[^a-zA-Z0-9.-]//g')
-    if [ -n "$current_hostname" ] && ! grep -wq "$current_hostname" /etc/hosts 2>/dev/null; then
+    if [ -n "$current_hostname" ] && ! awk -v host="$current_hostname" '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        {
+            sub(/#.*/, "")
+            for (i = 2; i <= NF; i++) {
+                if ($i == host) { found = 1; exit 0 }
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' /etc/hosts 2>/dev/null; then
         log_message "INFO" "将主机名 $current_hostname 添加到 /etc/hosts..."
         echo "127.0.1.1   $current_hostname" | as_root tee -a /etc/hosts >/dev/null
     fi
@@ -638,7 +746,7 @@ apt_install_with_retry() {
         if [ "$retry_count" -lt "$max_retries" ]; then
             log_message "INFO" "等待 ${retry_delay} 秒后重试..."
             sleep "$retry_delay"
-            as_root dpkg --configure -a 2>/dev/null || true
+            run_dpkg_configure 2>/dev/null || true
             run_apt_get -f install -y 2>/dev/null || true
         else
             log_message "ERROR" "软件包安装失败，已重试 $max_retries 次: $packages"
@@ -662,13 +770,12 @@ update_system_install_dependencies() {
         return 1
     fi
 
-    safe_execute -d "系统软件包升级" run_apt_get upgrade -y || true
     safe_execute -d "系统完整升级" run_apt_get full-upgrade -y || true
     safe_execute -d "清理过期缓存包" run_apt_get autoclean -y || true
     safe_execute -d "移除无用依赖包" run_apt_get autoremove -y || true
 
-    # Debian 12/13 的 defaults-debian.conf 默认使用 systemd 后端，显式安装 python3-systemd 防止精简镜像缺依赖启动失败
-    local base_packages="wget curl vim unzip zip fail2ban python3-systemd rsyslog iptables mtr netcat-openbsd"
+    # Debian 12/13 的 defaults-debian.conf 默认使用 systemd 后端，显式安装 python3-systemd 防止精简镜像缺依赖启动失败；mtr-tiny 提供同名 mtr 且不拉取 GTK/X11 依赖
+    local base_packages="wget curl vim unzip zip fail2ban python3-systemd rsyslog iptables mtr-tiny netcat-openbsd"
     if ! apt_install_with_retry "$base_packages"; then
         log_message "ERROR" "基础软件包安装失败"
         return 1
@@ -697,12 +804,27 @@ update_system_install_dependencies() {
 
 # ==================== 用户与密钥配置 ====================
 
+append_ssh_key_line() {
+    local key="$1"
+    local auth_keys="$2"
+    if as_root test -s "$auth_keys" && [ -n "$(as_root tail -c 1 "$auth_keys" 2>/dev/null || true)" ]; then
+        printf '\n' | as_root tee -a "$auth_keys" >/dev/null
+    fi
+    printf '%s\n' "$key" | as_root tee -a "$auth_keys" >/dev/null
+}
+
 configure_ssh_keys() {
     [ -z "$SSH_KEY" ] && return 0
 
     local current_user current_group target_home
     current_user=$(id -un)
     current_group=$(id -gn)
+
+    # root 身份同时新建管理员且禁用 root 登录时，仅由 create_admin_user 写入新用户，不向 root 额外注入公钥
+    if [ "$current_user" = "root" ] && [ "$CREATE_DEVOPS_USER" = "true" ] && [ "$DISABLE_ROOT_LOGIN" = "true" ]; then
+        return 0
+    fi
+
     target_home=$(getent passwd "$current_user" 2>/dev/null | cut -d: -f6)
     target_home="${target_home:-$HOME}"
 
@@ -722,7 +844,7 @@ configure_ssh_keys() {
     fi
 
     if ! as_root grep -qxF "$SSH_KEY" "$auth_keys"; then
-        printf '%s\n' "$SSH_KEY" | as_root tee -a "$auth_keys" >/dev/null
+        append_ssh_key_line "$SSH_KEY" "$auth_keys"
         log_message "INFO" "SSH 公钥已添加到用户 $current_user ($auth_keys)"
     else
         log_message "INFO" "SSH 公钥已存在于用户 $current_user"
@@ -744,7 +866,7 @@ create_admin_user() {
     if id "$SUDO_USERNAME" &>/dev/null; then
         log_message "INFO" "用户 $SUDO_USERNAME 已存在，更新权限和密钥配置"
     else
-        if ! as_root adduser --disabled-password --gecos "Administrator" "$SUDO_USERNAME"; then
+        if ! as_root adduser --disabled-password --gecos "Administrator" "$SUDO_USERNAME" </dev/null; then
             log_message "ERROR" "创建用户 $SUDO_USERNAME 失败"
             return 1
         fi
@@ -767,7 +889,7 @@ create_admin_user() {
     as_root touch "$user_auth_keys"
 
     if ! as_root grep -qxF "$SSH_KEY" "$user_auth_keys"; then
-        printf '%s\n' "$SSH_KEY" | as_root tee -a "$user_auth_keys" >/dev/null
+        append_ssh_key_line "$SSH_KEY" "$user_auth_keys"
     fi
 
     as_root chown -R "$SUDO_USERNAME:$user_group" "$user_ssh_dir"
@@ -788,9 +910,8 @@ create_admin_user() {
         log_message "ERROR" "sudoers 语法校验未通过"
         return 1
     fi
-    as_root mv "$sudoers_tmp" "$sudoers_file"
-    as_root chown root:root "$sudoers_file"
-    as_root chmod 440 "$sudoers_file"
+    as_root install -m 440 -o root -g root "$sudoers_tmp" "$sudoers_file"
+    rm -f "$sudoers_tmp"
 
     if ! sudo -u "$SUDO_USERNAME" sudo -n true 2>/dev/null; then
         log_message "ERROR" "验证用户 $SUDO_USERNAME 免密 sudo 权限失败"
@@ -826,8 +947,10 @@ backup_ssh_config() {
     as_root tee "$CONFIG_BACKUP_DIR/restore.sh" >/dev/null << EOF
 #!/bin/bash
 set -euo pipefail
-[ -f "$CONFIG_BACKUP_DIR/sshd_config.bak" ] && sudo cp -a "$CONFIG_BACKUP_DIR/sshd_config.bak" "$SSH_CONFIG"
-if [ -d "$CONFIG_BACKUP_DIR/sshd_config.d" ]; then
+if sudo test -f "$CONFIG_BACKUP_DIR/sshd_config.bak"; then
+    sudo cp -a "$CONFIG_BACKUP_DIR/sshd_config.bak" "$SSH_CONFIG"
+fi
+if sudo test -d "$CONFIG_BACKUP_DIR/sshd_config.d"; then
     sudo mkdir -p "$SSH_CONFIG_DIR"
     sudo find "$SSH_CONFIG_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
     sudo cp -a "$CONFIG_BACKUP_DIR/sshd_config.d"/. "$SSH_CONFIG_DIR/"
@@ -844,13 +967,13 @@ EOF
 }
 
 restore_ssh_config_from_backup() {
-    if [ ! -f "$CONFIG_BACKUP_DIR/sshd_config.bak" ]; then
+    if ! as_root test -f "$CONFIG_BACKUP_DIR/sshd_config.bak"; then
         log_message "ERROR" "未找到 SSH 备份文件: $CONFIG_BACKUP_DIR/sshd_config.bak"
         return 1
     fi
 
     as_root cp -a "$CONFIG_BACKUP_DIR/sshd_config.bak" "$SSH_CONFIG"
-    if [ -d "$CONFIG_BACKUP_DIR/sshd_config.d" ]; then
+    if as_root test -d "$CONFIG_BACKUP_DIR/sshd_config.d"; then
         as_root mkdir -p "$SSH_CONFIG_DIR"
         as_root find "$SSH_CONFIG_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
         as_root cp -a "$CONFIG_BACKUP_DIR/sshd_config.d"/. "$SSH_CONFIG_DIR/"
@@ -931,7 +1054,7 @@ validate_and_restart_ssh() {
     sleep 1
 
     if ! as_root ss -tlnp | awk -v port="$expected_port" '
-        $4 ~ ("(:|\\.)" port "$") && ($0 ~ /"sshd"/ || $0 ~ /"systemd"/) { found = 1; exit 0 }
+        $4 ~ ("(:|\\.)" port "$") && ($0 ~ /"sshd"/ || $0 ~ /"systemd"/) { found = 1 }
         END { exit(found ? 0 : 1) }
     '; then
         log_message "ERROR" "SSH 未能在端口 ${expected_port} 上正常监听"
@@ -952,9 +1075,9 @@ configure_ssh() {
 
     local current_cfg current_port current_passwd_auth current_permit_root
     current_cfg=$(read_sshd_effective)
-    current_port=$(echo "$current_cfg" | awk '/^port / {print $2; exit}')
-    current_passwd_auth=$(echo "$current_cfg" | awk '/^passwordauthentication / {print $2; exit}')
-    current_permit_root=$(echo "$current_cfg" | awk '/^permitrootlogin / {print $2; exit}')
+    current_port=$(awk '/^port / {print $2; exit}' <<< "$current_cfg")
+    current_passwd_auth=$(awk '/^passwordauthentication / {print $2; exit}' <<< "$current_cfg")
+    current_permit_root=$(awk '/^permitrootlogin / {print $2; exit}' <<< "$current_cfg")
 
     local effective_port="${SSH_PORT:-${current_port:-22}}"
     local target_passwd_auth="${current_passwd_auth:-yes}"
@@ -1003,7 +1126,7 @@ configure_ssh() {
 
     # 3. 按当前 OpenSSH 版本选择键盘交互认证指令（8.7+ 用 KbdInteractiveAuthentication，8.2/8.4 用 ChallengeResponseAuthentication）
     local kbd_auth_directive="ChallengeResponseAuthentication no"
-    if echo "$current_cfg" | grep -q '^kbdinteractiveauthentication '; then
+    if grep -q '^kbdinteractiveauthentication ' <<< "$current_cfg"; then
         kbd_auth_directive="KbdInteractiveAuthentication no"
     fi
 
@@ -1056,9 +1179,13 @@ UsePAM yes
 EOF
     as_root chmod 644 "$SSH_SECURITY_CONF"
 
-    if [ -n "$SSH_PORT" ] && command -v ufw >/dev/null 2>&1 && as_root ufw status 2>/dev/null | grep -q "Status: active"; then
-        log_message "INFO" "在 UFW 中放行 SSH 端口 $effective_port/tcp"
-        as_root ufw allow "$effective_port/tcp" comment 'SSH Port' >/dev/null 2>&1 || true
+    if [ -n "$SSH_PORT" ] && command -v ufw >/dev/null 2>&1; then
+        local ufw_status
+        ufw_status=$(as_root ufw status 2>/dev/null || true)
+        if grep -q "Status: active" <<< "$ufw_status"; then
+            log_message "INFO" "在 UFW 中放行 SSH 端口 $effective_port/tcp"
+            as_root ufw allow "$effective_port/tcp" comment 'SSH Port' >/dev/null 2>&1 || true
+        fi
     fi
 
     if ! validate_and_restart_ssh "$effective_port"; then
@@ -1104,8 +1231,18 @@ configure_fail2ban() {
     local ssh_port
     ssh_port=$(get_effective_ssh_port)
 
+    # Debian 13 defaults-debian.conf 默认使用 banaction = nftables，但同时安装 iptables 会满足 fail2ban 的 nftables|iptables 推荐依赖导致缺 nft
+    if grep -Eq '^[[:space:]]*banaction[[:space:]]*=[[:space:]]*nftables' /etc/fail2ban/jail.d/defaults-debian.conf 2>/dev/null \
+        && ! command -v nft >/dev/null 2>&1; then
+        log_message "INFO" "检测到 Fail2ban 默认使用 nftables 但缺少 nft，正在安装 nftables..."
+        if ! apt_install_with_retry "nftables" 2 5; then
+            log_message "WARNING" "nftables 安装失败，Fail2ban 封禁动作可能无法生效"
+        fi
+    fi
+
     as_root mkdir -p /etc/fail2ban/jail.d
-    as_root tee /etc/fail2ban/jail.d/custom.conf >/dev/null << EOF
+    [ -f "$FAIL2BAN_LEGACY_CONF" ] && as_root rm -f "$FAIL2BAN_LEGACY_CONF"
+    as_root tee "$FAIL2BAN_CUSTOM_CONF" >/dev/null << EOF
 [DEFAULT]
 bantime = 1800
 findtime = 600
@@ -1219,7 +1356,10 @@ EOF
 configure_timezone_ntp() {
     log_message "INFO" "配置时区与 NTP 时间同步..."
 
-    as_root timedatectl set-timezone Asia/Shanghai
+    if ! as_root timedatectl set-timezone Asia/Shanghai 2>/dev/null; then
+        as_root ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+        echo "Asia/Shanghai" | as_root tee /etc/timezone >/dev/null
+    fi
 
     local region="$SERVER_REGION"
     if [ "$region" = "auto" ]; then
@@ -1355,11 +1495,11 @@ configure_system_optimization() {
 show_summary() {
     local current_cfg ssh_port passwd_auth pubkey_auth root_login
     current_cfg=$(read_sshd_effective)
-    ssh_port=$(echo "$current_cfg" | awk '/^port / {print $2; exit}')
+    ssh_port=$(awk '/^port / {print $2; exit}' <<< "$current_cfg")
     ssh_port="${ssh_port:-$(get_effective_ssh_port)}"
-    passwd_auth=$(echo "$current_cfg" | awk '/^passwordauthentication / {print $2; exit}')
-    pubkey_auth=$(echo "$current_cfg" | awk '/^pubkeyauthentication / {print $2; exit}')
-    root_login=$(echo "$current_cfg" | awk '/^permitrootlogin / {print $2; exit}')
+    passwd_auth=$(awk '/^passwordauthentication / {print $2; exit}' <<< "$current_cfg")
+    pubkey_auth=$(awk '/^pubkeyauthentication / {print $2; exit}' <<< "$current_cfg")
+    root_login=$(awk '/^permitrootlogin / {print $2; exit}' <<< "$current_cfg")
 
     local tz ntp_state="未运行"
     tz=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo "未知")
