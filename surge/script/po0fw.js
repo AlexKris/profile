@@ -8,10 +8,10 @@
  * 参数（模块 argument）：
  *   api    加白接口 base URL
  *   tokens 别名:token，逗号分隔，别名可省略
- *   slots  网络名@槽位，逗号分隔；网络名为 WiFi SSID，cellular 代表蜂窝，wired 代表有线；未列出的网络不带 slot
+ *   slots  网络标识@槽位，逗号分隔；支持 router:网关IP（最高优先级）/ WiFi SSID / cellular / wired；未列出的网络不带 slot
  *   quiet  true 只在失败或本机新出口占坑位时通知；面板触发时成功静默、失败仍通知
  *
- * 只用到 Surge 的 $argument / $cronexp / $trigger / $input / $network / $httpClient / $persistentStore / $notification / $done。
+ * 只用到 Surge 的 $argument / $cronexp / $trigger / $input / $environment / $network / $httpClient / $persistentStore / $notification / $done。
  */
 
 const DEFAULT_API = "https://124.221.69.228/api/firewall";
@@ -53,20 +53,34 @@ function parseTokens(raw) {
   });
 }
 
-// 当前网络：蜂窝 → cellular；WiFi → SSID；非蜂窝且有主接口但读不到 SSID → wired；无接口 → offline
-// 注意：Surge 需要定位权限才读得到 SSID，未授权时 WiFi 也会被判成 wired
+function isIOS() {
+  try {
+    const sys = typeof $environment !== "undefined" && $environment && $environment.system;
+    return sys === "iOS" || sys === "iPadOS";
+  } catch (e) {
+    return false;
+  }
+}
+
+// 当前网络：蜂窝 → cellular；外接/扩展坞有线（macOS 非 en0~2，iOS 非 en0）→ wired（忽略后台残留 SSID）；
+// 否则有 SSID → SSID；非蜂窝且有主接口 → wired；无接口 → offline
+// 注意：Surge 需要定位权限才读得到 SSID，未授权时 WiFi 也会被判成 wired（可用 router:网关IP 精确匹配）
 function currentNet() {
   try {
     const v4 = ($network.v4 && $network.v4.primaryInterface) || "";
     const v6 = ($network.v6 && $network.v6.primaryInterface) || "";
+    const router = ($network.v4 && $network.v4.primaryRouter) || "";
     const primary = v4 || v6;
-    if (/^pdp_ip/.test(primary)) return { name: "cellular", isCell: true, offline: false };
+    if (/^pdp_ip/.test(primary)) return { name: "cellular", isCell: true, offline: false, iface: primary, router };
     const ssid = $network.wifi && $network.wifi.ssid;
-    if (ssid) return { name: ssid, isCell: false, offline: false };
-    if (primary) return { name: "wired", isCell: false, offline: false };
-    return { name: "", isCell: false, offline: true };
+    const maybeBuiltinWifi = isIOS() ? primary === "en0" : /^en[012]$/.test(primary);
+    if (ssid && (!primary || maybeBuiltinWifi)) {
+      return { name: ssid, isCell: false, offline: false, iface: primary, router };
+    }
+    if (primary) return { name: "wired", isCell: false, offline: false, iface: primary, router };
+    return { name: "", isCell: false, offline: true, iface: "", router: "" };
   } catch (e) {
-    return { name: "", isCell: false, offline: false };
+    return { name: "", isCell: false, offline: false, iface: "", router: "" };
   }
 }
 
@@ -75,13 +89,30 @@ function parseSlots(s) {
   stripQuotes(s).split(",").map(t => t.trim()).filter(Boolean).forEach(t => {
     const i = t.lastIndexOf("@");
     if (i <= 0) return;
-    const netName = t.slice(0, i).trim();
+    let key = t.slice(0, i).trim();
     const rawSlot = t.slice(i + 1).trim();
-    if (!netName) return;
-    if (/^\d+$/.test(rawSlot)) m.set(netName, { value: String(parseInt(rawSlot, 10)), invalid: null });
-    else m.set(netName, { value: null, invalid: rawSlot });
+    if (!key) return;
+    const rm = /^router:(.+)$/i.exec(key);
+    if (rm) {
+      const ip = rm[1].trim();
+      if (!ip) return;
+      key = "router:" + ip;
+    }
+    if (/^\d+$/.test(rawSlot)) m.set(key, { value: String(parseInt(rawSlot, 10)), invalid: null });
+    else m.set(key, { value: null, invalid: rawSlot });
   });
   return m;
+}
+
+function resolveSlot(slotMap, net) {
+  if (net.router) {
+    const rKey = "router:" + net.router;
+    if (slotMap.has(rKey)) return { entry: slotMap.get(rKey), matchedKey: rKey, byRouter: true };
+  }
+  if (net.name && slotMap.has(net.name)) {
+    return { entry: slotMap.get(net.name), matchedKey: net.name, byRouter: false };
+  }
+  return { entry: undefined, matchedKey: "", byRouter: false };
 }
 
 function toC24(ip) {
@@ -276,6 +307,7 @@ function formatEntries(entries, currentIp) {
 
     const net = currentNet();
     if (net.offline) {
+      console.log("net=offline");
       return $done({
         title: "Po0 防火墙 · 无网络",
         content: `当前无可用网络，已跳过\n\n上次运行 ${formatTime()}`,
@@ -284,12 +316,12 @@ function formatEntries(entries, currentIp) {
       });
     }
 
-    const slotEntry = net.name ? parseSlots(args.slots).get(net.name) : undefined;
+    const { entry: slotEntry, matchedKey, byRouter } = resolveSlot(parseSlots(args.slots), net);
     if (slotEntry && slotEntry.invalid !== null) {
       const msg = `槽位无效：@${slotEntry.invalid}`;
-      $notification.post("Po0 防火墙", msg, `网络 ${net.name} 的槽位须为非负整数（如 0～4）`);
+      $notification.post("Po0 防火墙", msg, `网络 ${matchedKey} 的槽位须为非负整数（如 0～4）`);
       return $done({
-        title: `Po0 防火墙 · ${net.name}`,
+        title: `Po0 防火墙 · ${matchedKey}`,
         content: `❌ ${msg}\n\n上次运行 ${formatTime()}`,
         icon: "exclamationmark.shield",
         "icon-color": "#FF3B30",
@@ -297,7 +329,12 @@ function formatEntries(entries, currentIp) {
     }
 
     const slot = slotEntry ? slotEntry.value : undefined;
-    const baseNetLabel = net.isCell ? "蜂窝" : net.name === "wired" ? "有线" : (net.name || "未知网络");
+    console.log(
+      `net=${net.name || "unknown"} iface=${net.iface || "-"} router=${net.router || "-"} slot=${slot !== undefined ? slot : "-"}${byRouter ? " (by router)" : ""}`
+    );
+    const baseNetLabel = byRouter
+      ? (net.name === "wired" ? "有线" : net.router)
+      : (net.isCell ? "蜂窝" : net.name === "wired" ? "有线" : (net.name || "未知网络"));
     const netLabel = baseNetLabel + (slot !== undefined ? ` → 槽位 ${slot}` : "");
 
     const results = await Promise.all(tokens.map(async item => {
