@@ -145,10 +145,14 @@ dns:
     - "+.miwifi.com"
     - "+.market.xiaomi.com"
   default-nameserver: [119.29.29.29, 223.5.5.5]
-  # 真实解析：局域网域名问系统 DNS，国内域名走阿里/腾讯，其余经 Proxy 问 Cloudflare
+  # 真实解析：按路由优先级分流，避免代理规则集被后面的 apple / cn_domain 抢走解析
   nameserver-policy:
     '+.lan,+.local,+.internal,+.localdomain,+.home.arpa,+.miwifi.com,+.m2m,+.bogon': system
-    'rule-set:direct_extra,apple,microsoft_cdn,direct,cn_domain': ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
+    'rule-set:direct_extra': ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
+    'rule-set:speedtest_domain,ai,stream_jp,stream,telegram,apple_proxy': ["https://1.1.1.1/dns-query#Proxy"]
+    'rule-set:apple,microsoft_cdn': ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
+    'rule-set:download_domain,download_nonip,google': ["https://1.1.1.1/dns-query#Proxy"]
+    'rule-set:direct,cn_domain': ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
   nameserver: ["https://1.1.1.1/dns-query#Proxy"]
   # DIRECT 拨号和节点域名用国内 DNS，避免依赖尚未建立的代理
   direct-nameserver: ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]

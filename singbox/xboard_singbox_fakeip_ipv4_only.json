@@ -519,8 +519,7 @@
       },
       {
         "rule_set": [
-          "telegram",
-          "telegram-ip"
+          "telegram"
         ],
         "action": "route",
         "outbound": "Telegram"
@@ -575,6 +574,13 @@
         ],
         "action": "route",
         "outbound": "Direct"
+      },
+      {
+        "rule_set": [
+          "telegram-ip"
+        ],
+        "action": "route",
+        "outbound": "Telegram"
       },
       {
         "rule_set": [

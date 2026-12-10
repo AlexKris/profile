@@ -29,8 +29,8 @@ def port(kind=socket.SOCK_STREAM):
         return sock.getsockname()[1]
 
 
-def query(dns_port, name):
-    question = b"".join(bytes([len(part)]) + part.encode() for part in name.split(".")) + b"\0\0\1\0\1"
+def query(dns_port, name, qtype=1):
+    question = b"".join(bytes([len(part)]) + part.encode() for part in name.split(".")) + b"\0" + struct.pack("!HH", qtype, 1)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(3)
         sock.sendto(struct.pack("!HHHHHH", 1234, 0x100, 1, 0, 0, 0) + question, ("127.0.0.1", dns_port))
@@ -45,12 +45,16 @@ class DNSHandler(socketserver.BaseRequestHandler):
             size = packet[offset]
             parts.append(packet[offset + 1:offset + 1 + size].decode())
             offset += size + 1
+        qtype = struct.unpack("!H", packet[offset + 1:offset + 3])[0]
         name = ".".join(parts)
         self.server.hits.append((self.server.label, name))
         answer = b""
-        if self.server.label == "local":
+        if self.server.label == "local" and qtype == 1:
             answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("127.0.0.1")
-        header = packet[:2] + struct.pack("!HHHHH", 0x8180 if answer else 0x8183, 1, bool(answer), 0, 0)
+        elif qtype == 1:
+            ip = "192.0.2.10" if self.server.label == "domestic" else "198.51.100.10"
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
+        header = packet[:2] + struct.pack("!HHHHH", 0x8180, 1, bool(answer), 0, 0)
         sock.sendto(header + packet[12:offset + 5] + answer, self.client_address)
 
 
@@ -69,11 +73,11 @@ class DNSTests(unittest.TestCase):
     def setUp(self):
         self.resources = contextlib.ExitStack()
         self.addCleanup(self.resources.close)
-        self.hits, self.servers = [], []
-        for label in ("local", "public"):
+        self.hits, self.servers = [], {}
+        for label in ("local", "domestic", "proxy"):
             server = self.resources.enter_context(socketserver.UDPServer(("127.0.0.1", 0), DNSHandler))
             server.label, server.hits = label, self.hits
-            self.servers.append(server)
+            self.servers[label] = server
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.resources.callback(server.shutdown)
         self.origin = self.resources.enter_context(http.server.HTTPServer(("127.0.0.1", 0), HTTPHandler))
@@ -88,25 +92,42 @@ class DNSTests(unittest.TestCase):
             config.pop(key, None)
         config["proxy-providers"] = {"sub": {"type": "inline", "payload": [
             {"name": "HK RFC fixture", "type": "socks5", "server": "127.0.0.1", "port": port()}]}}
+        domain_payloads = {
+            "direct_extra": ["+.msftconnecttest.com", "+.msftncsi.com", "mirrors.aliyun.com"],
+            "ai": ["+.kimi.ai"],
+            "stream": ["tv.apple.com", "+.biliintl.com"],
+            "apple_proxy": ["+.mask.icloud.com"],
+            "apple": ["+.apple.com", "+.icloud.com"],
+            "game_download": ["+.cdn.blizzard.com"],
+            "download_domain": ["mirrors.aliyun.com", "+.cdn.blizzard.com", "+.allawnofs.com"],
+            "direct": ["+.lan", "+.local", "+.internal", "+.localdomain", "+.home.arpa", "+.m2m", "+.bogon"],
+            "cn_domain": ["+.miwifi.com", "+.kimi.ai", "+.biliintl.com", "+.blizzard.com", "+.allawnofs.com", "mirrors.aliyun.com", "+.baidu.com"],
+        }
         for name, provider in config["rule-providers"].items():
             behavior = provider["behavior"]
-            payload = {"domain": ["+.unused.invalid"], "classical": ["DOMAIN,unused.invalid"],
+            payload = {"domain": domain_payloads.get(name, ["+.unused.invalid"]),
+                       "classical": ["DOMAIN,unused.invalid"],
                        "ipcidr": ["192.0.2.0/24"]}[behavior]
-            if name == "direct":
-                payload = ["+.lan", "+.local", "+.internal", "+.localdomain", "+.home.arpa", "+.m2m", "+.bogon"]
-            elif name == "cn_domain":
-                payload = ["+.miwifi.com"]
-            elif name == "direct_extra":
-                payload = ["+.msftconnecttest.com", "+.msftncsi.com"]
             provider.clear()
             provider.update(type="inline", behavior=behavior, payload=payload)
         dns = config["dns"]
         dns["listen"] = f"127.0.0.1:{port(socket.SOCK_DGRAM)}"
-        local, public = [f"udp://127.0.0.1:{server.server_address[1]}" for server in self.servers]
-        dns["nameserver-policy"] = {key: local if value == "system" else public
+        endpoints = {label: f"udp://127.0.0.1:{server.server_address[1]}"
+                     for label, server in self.servers.items()}
+
+        def map_server(value):
+            if value == "system":
+                return endpoints["local"]
+            items = value if isinstance(value, list) else [value]
+            if any("#Proxy" in item for item in items):
+                return [endpoints["proxy"]]
+            return [endpoints["domestic"]]
+
+        dns["nameserver-policy"] = {key: map_server(value)
                                     for key, value in dns["nameserver-policy"].items()}
-        for key in ("nameserver", "default-nameserver", "proxy-server-nameserver", "direct-nameserver"):
-            dns[key] = [public]
+        dns["nameserver"] = [endpoints["proxy"]]
+        for key in ("default-nameserver", "proxy-server-nameserver", "direct-nameserver"):
+            dns[key] = [endpoints["domestic"]]
         dns["use-system-hosts"] = False
         return config
 
@@ -114,7 +135,7 @@ class DNSTests(unittest.TestCase):
     def running(self, config):
         with tempfile.TemporaryDirectory(prefix="mihomo-dns-test-") as directory:
             path = Path(directory) / "config.yaml"
-            path.write_text(yaml.safe_dump(config, allow_unicode=True))
+            path.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
             with (Path(directory) / "core.log").open("w+") as log:
                 process = subprocess.Popen([CORE, "-d", directory, "-f", str(path)], stdout=log, stderr=log)
                 try:
@@ -134,8 +155,8 @@ class DNSTests(unittest.TestCase):
                     process.wait(timeout=5)
 
     def test_local_dns_queries_and_direct_connections(self):
-        for name in ("desktop.yaml", "mobile.yaml"):
-            path = ROOT / name
+        for profile in ("desktop.yaml", "mobile.yaml", "claude.yaml"):
+            path = ROOT / profile
             with self.subTest(profile=path.name):
                 config = self.config(path)
                 with self.running(config):
@@ -155,6 +176,30 @@ class DNSTests(unittest.TestCase):
                                 conn.close()
                             self.assertTrue(self.hits)
                             self.assertTrue(all(label == "local" for label, _ in self.hits), self.hits)
+
+    def test_nameserver_policy_follows_route_priority(self):
+        for profile in ("desktop.yaml", "mobile.yaml", "claude.yaml"):
+            path = ROOT / profile
+            with self.subTest(profile=path.name):
+                config = self.config(path)
+                dns_port = int(config["dns"]["listen"].split(":")[-1])
+                cases = [
+                    ("mask.icloud.com", 16, "proxy"),
+                    ("tv.apple.com", 16, "proxy"),
+                    ("kimi.ai", 16, "proxy"),
+                    ("biliintl.com", 16, "proxy"),
+                    ("allawnofs.com", 16, "proxy"),
+                    ("www.apple.com", 16, "domestic"),
+                    ("mirrors.aliyun.com", 16, "domestic"),
+                    ("www.baidu.com", 16, "domestic"),
+                    ("cdn.blizzard.com", 1, "proxy" if profile == "mobile.yaml" else "domestic"),
+                ]
+                with self.running(config):
+                    for domain, qtype, expected in cases:
+                        with self.subTest(domain=domain, qtype=qtype):
+                            self.hits.clear()
+                            query(dns_port, domain, qtype)
+                            self.assertEqual(self.hits, [(expected, domain)])
 
 
 if __name__ == "__main__":
